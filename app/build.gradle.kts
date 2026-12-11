@@ -365,6 +365,7 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.all { it.systemProperty("nuvio.port.root", layout.buildDirectory.dir("test-root").get().asFile.absolutePath) }
     }
 }
 

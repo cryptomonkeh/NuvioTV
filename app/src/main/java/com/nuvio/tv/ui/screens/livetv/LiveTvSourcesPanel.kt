@@ -49,71 +49,256 @@ import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
-import com.nuvio.tv.data.livetv.LiveTvSettings
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.rememberCoroutineScope
+import com.nuvio.app.features.iptv.IptvPlaylist
+import com.nuvio.app.features.iptv.IptvPlaylistType
+import com.nuvio.tv.data.livetv.LiveTvRepository
+import kotlinx.coroutines.launch
 import com.nuvio.tv.ui.theme.NuvioTheme
 
-/**
- * Where the user pastes their provider's M3U link and, optionally, an XMLTV guide link.
- * Links are masked once saved because they usually contain the account password.
- */
-@OptIn(ExperimentalTvMaterial3Api::class)
+/** The Sources tab: the user's providers, each with its state, and a form to add or change one. */
 @Composable
-internal fun LiveTvSourcesPanel(
-    settings: LiveTvSettings,
-    onSave: (playlistUrl: String, guideUrl: String) -> Unit,
-    onHideVodChange: (Boolean) -> Unit,
-    onCancel: (() -> Unit)?,
+internal fun LiveTvSourcesTab(
+    sources: List<LiveTvRepository.SourceStatus>,
+    onAdd: (IptvPlaylist) -> Unit,
+    onUpdate: (IptvPlaylist) -> Unit,
+    onRemove: (String) -> Unit,
+    onRefresh: (String) -> Unit,
+    onTest: suspend (IptvPlaylist) -> Pair<Boolean, String>,
     modifier: Modifier = Modifier,
 ) {
-    var playlist by remember(settings.playlistUrl) { mutableStateOf(settings.playlistUrl) }
-    var guide by remember(settings.guideUrl) { mutableStateOf(settings.guideUrl) }
-    val firstField = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { firstField.requestFocus() } }
+    // null = the list; a playlist with an empty id = adding; otherwise editing that one.
+    var editing by remember { mutableStateOf<IptvPlaylist?>(null) }
+    val showForm = editing != null || sources.isEmpty()
+    BackHandler(enabled = editing != null) { editing = null }
 
     Column(
         modifier = modifier
-            .widthIn(max = 900.dp)
-            .background(NuvioTheme.colors.BackgroundCard, RoundedCornerShape(NuvioTheme.radii.lg))
-            .padding(NuvioTheme.spacing.xl),
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)
     ) {
+        if (showForm) {
+            SourceForm(
+                initial = editing ?: IptvPlaylist(id = "", type = IptvPlaylistType.M3u, name = ""),
+                firstSource = sources.isEmpty(),
+                onSave = { p ->
+                    if (p.id.isEmpty()) onAdd(p) else onUpdate(p)
+                    editing = null
+                },
+                onCancel = if (sources.isEmpty()) null else ({ editing = null }),
+                onTest = onTest,
+            )
+            return@Column
+        }
         Text(
-            text = "Live TV sources",
+            text = "Your TV sources",
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.SemiBold,
             color = NuvioTheme.colors.TextPrimary
         )
         Text(
-            text = "Paste the M3U playlist link from your IPTV provider. The guide link is optional when the playlist already names one. Both links stay on this device.",
+            text = "Channels from every source are combined into one guide. Logins stay on this TV and are never synced.",
             style = MaterialTheme.typography.bodyMedium,
             color = NuvioTheme.colors.TextSecondary
         )
+        val addRequester = remember { FocusRequester() }
+        LaunchedEffect(Unit) { runCatching { addRequester.requestFocus() } }
+        PanelButton(text = "+  Add a source", modifier = Modifier.focusRequester(addRequester)) {
+            editing = IptvPlaylist(id = "", type = IptvPlaylistType.M3u, name = "")
+        }
+        sources.forEach { source ->
+            SourceCard(
+                source = source,
+                onEdit = { editing = source.playlist },
+                onRefresh = { onRefresh(source.playlist.id) },
+                onRemove = { onRemove(source.playlist.id) },
+            )
+        }
+    }
+}
+
+private fun IptvPlaylistType.label(): String = when (this) {
+    IptvPlaylistType.M3u -> "M3U link"
+    IptvPlaylistType.Xtream -> "Xtream login"
+    IptvPlaylistType.Stalker -> "MAC portal"
+    IptvPlaylistType.Addon -> "Add-on"
+}
+
+@Composable
+private fun SourceCard(
+    source: LiveTvRepository.SourceStatus,
+    onEdit: () -> Unit,
+    onRefresh: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    var confirmRemove by remember(source.playlist.id) { mutableStateOf(false) }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(NuvioTheme.colors.BackgroundCard, RoundedCornerShape(NuvioTheme.radii.md))
+            .padding(NuvioTheme.spacing.md),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = source.playlist.name.ifBlank { source.playlist.type.label() },
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = NuvioTheme.colors.TextPrimary
+            )
+            val status = when {
+                source.loading -> "Updating…"
+                source.error != null -> source.error
+                source.channelCount != null -> "%,d channels".format(source.channelCount)
+                else -> "Not loaded yet"
+            }
+            Text(
+                text = "${source.playlist.type.label()} · $status",
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (source.error != null && !source.loading) NuvioTheme.colors.Error else NuvioTheme.colors.TextSecondary,
+                maxLines = 2
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)) {
+            PanelButton(text = "Refresh", onClick = onRefresh)
+            if (source.playlist.type != IptvPlaylistType.Addon) PanelButton(text = "Edit", onClick = onEdit)
+            PanelButton(text = if (confirmRemove) "Press again to remove" else "Remove") {
+                if (confirmRemove) onRemove() else confirmRemove = true
+            }
+        }
+    }
+}
+
+@Composable
+private fun SourceForm(
+    initial: IptvPlaylist,
+    firstSource: Boolean,
+    onSave: (IptvPlaylist) -> Unit,
+    onCancel: (() -> Unit)?,
+    onTest: suspend (IptvPlaylist) -> Pair<Boolean, String>,
+) {
+    var type by remember(initial) { mutableStateOf(initial.type.takeIf { it != IptvPlaylistType.Addon } ?: IptvPlaylistType.M3u) }
+    var name by remember(initial) { mutableStateOf(initial.name) }
+    var url by remember(initial) { mutableStateOf(initial.url.orEmpty()) }
+    var server by remember(initial) { mutableStateOf(initial.server.orEmpty()) }
+    var username by remember(initial) { mutableStateOf(initial.username.orEmpty()) }
+    var password by remember(initial) { mutableStateOf(initial.password.orEmpty()) }
+    var epg by remember(initial) { mutableStateOf(initial.epgUrl.orEmpty()) }
+    var testLine by remember(initial) { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var testing by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val firstField = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { firstField.requestFocus() } }
+
+    fun draft(): IptvPlaylist {
+        val fallbackName = when (type) {
+            IptvPlaylistType.M3u -> hostOf(url) ?: "My channels"
+            else -> hostOf(server) ?: "My channels"
+        }
+        return initial.copy(
+            type = type,
+            name = name.trim().ifBlank { fallbackName },
+            url = url.trim().takeIf { type == IptvPlaylistType.M3u && it.isNotEmpty() },
+            server = server.trim().takeIf { type != IptvPlaylistType.M3u && it.isNotEmpty() },
+            username = username.trim().takeIf { type != IptvPlaylistType.M3u && it.isNotEmpty() },
+            password = password.takeIf { type == IptvPlaylistType.Xtream && it.isNotEmpty() },
+            epgUrl = epg.trim().ifBlank { null },
+        )
+    }
+    val complete = when (type) {
+        IptvPlaylistType.M3u -> url.isNotBlank()
+        IptvPlaylistType.Xtream -> server.isNotBlank() && username.isNotBlank() && password.isNotBlank()
+        else -> server.isNotBlank() && username.isNotBlank()
+    }
+
+    Column(
+        modifier = Modifier
+            .widthIn(max = 960.dp)
+            .background(NuvioTheme.colors.BackgroundCard, RoundedCornerShape(NuvioTheme.radii.lg))
+            .padding(NuvioTheme.spacing.xl),
+        verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)
+    ) {
+        Text(
+            text = when {
+                firstSource -> "Set up Live TV"
+                initial.id.isEmpty() -> "Add a source"
+                else -> "Change ${initial.name}"
+            },
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = NuvioTheme.colors.TextPrimary
+        )
+        Text(
+            text = "Pick what your IPTV provider gave you, fill it in, then press Check. It stays on this TV.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = NuvioTheme.colors.TextSecondary
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)) {
+            listOf(IptvPlaylistType.M3u, IptvPlaylistType.Xtream, IptvPlaylistType.Stalker).forEachIndexed { i, t ->
+                GuideChip(
+                    text = t.label(),
+                    selected = t == type,
+                    modifier = if (i == 0) Modifier.focusRequester(firstField) else Modifier,
+                    onClick = { type = t; testLine = null }
+                )
+            }
+        }
+        when (type) {
+            IptvPlaylistType.M3u -> LinkField(
+                label = "Playlist link",
+                value = url,
+                onValueChange = { url = it; testLine = null },
+                placeholder = "http://provider.example/get.php?username=…",
+                surfaceRequester = remember { FocusRequester() },
+                secret = true
+            )
+            IptvPlaylistType.Xtream -> {
+                LinkField("Server address", server, { server = it; testLine = null }, "http://provider.example:8080", remember { FocusRequester() })
+                LinkField("Username", username, { username = it; testLine = null }, "", remember { FocusRequester() }, keyboardType = KeyboardType.Text)
+                LinkField("Password", password, { password = it; testLine = null }, "", remember { FocusRequester() }, secret = true, keyboardType = KeyboardType.Password)
+            }
+            else -> {
+                LinkField("Portal address", server, { server = it; testLine = null }, "http://portal.example/c/", remember { FocusRequester() })
+                LinkField("MAC address", username, { username = it; testLine = null }, "00:1A:79:…", remember { FocusRequester() }, keyboardType = KeyboardType.Text)
+            }
+        }
+        LinkField("Name (optional)", name, { name = it }, "Shown on the Sources tab", remember { FocusRequester() }, keyboardType = KeyboardType.Text)
         LinkField(
-            label = "Playlist link (M3U)",
-            value = playlist,
-            onValueChange = { playlist = it },
-            placeholder = "http://provider.example/get.php?username=…",
-            surfaceRequester = firstField
+            label = "Guide link (optional)",
+            value = epg,
+            onValueChange = { epg = it },
+            placeholder = "Leave empty to use the provider's own guide",
+            surfaceRequester = remember { FocusRequester() },
+            secret = true
         )
-        LinkField(
-            label = "Guide link (XMLTV, optional)",
-            value = guide,
-            onValueChange = { guide = it },
-            placeholder = "Leave empty to use the playlist's own guide",
-            surfaceRequester = remember { FocusRequester() }
-        )
-        ToggleRow(
-            text = "Hide films and series from the channel list",
-            checked = settings.hideVod,
-            onToggle = { onHideVodChange(!settings.hideVod) }
-        )
-        Spacer(Modifier.height(NuvioTheme.spacing.xs))
+        testLine?.let { (ok, text) ->
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (ok) NuvioTheme.colors.Success else NuvioTheme.colors.Error
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)) {
-            PanelButton(text = "Save", enabled = playlist.isNotBlank()) { onSave(playlist.trim(), guide.trim()) }
+            PanelButton(text = if (testing) "Checking…" else "Check", enabled = complete && !testing) {
+                testing = true
+                testLine = null
+                scope.launch {
+                    testLine = onTest(draft())
+                    testing = false
+                }
+            }
+            PanelButton(text = "Save", enabled = complete) { onSave(draft()) }
             if (onCancel != null) PanelButton(text = "Cancel", onClick = onCancel)
         }
     }
 }
+
+private fun hostOf(link: String): String? =
+    runCatching { java.net.URI(link.trim()).host }.getOrNull()?.removePrefix("www.")?.takeIf { it.isNotBlank() }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -123,6 +308,8 @@ private fun LinkField(
     onValueChange: (String) -> Unit,
     placeholder: String,
     surfaceRequester: FocusRequester,
+    secret: Boolean = false,
+    keyboardType: KeyboardType = KeyboardType.Uri,
 ) {
     var editing by remember { mutableStateOf(false) }
     val fieldRequester = remember { FocusRequester() }
@@ -172,9 +359,9 @@ private fun LinkField(
                             }
                         },
                     singleLine = true,
-                    // Show the link only while editing; it usually contains the account password.
-                    visualTransformation = if (editing || value.isEmpty()) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done, autoCorrectEnabled = false),
+                    // Links and passwords show only while editing; a link usually carries the account password.
+                    visualTransformation = if (!secret || editing || value.isEmpty()) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = ImeAction.Done, autoCorrectEnabled = false),
                     keyboardActions = KeyboardActions(onDone = {
                         editing = false
                         keyboard?.hide()
@@ -190,34 +377,6 @@ private fun LinkField(
                     }
                 )
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalTvMaterial3Api::class)
-@Composable
-private fun ToggleRow(text: String, checked: Boolean, onToggle: () -> Unit) {
-    Surface(
-        onClick = onToggle,
-        colors = ClickableSurfaceDefaults.colors(
-            containerColor = Color.Transparent,
-            focusedContainerColor = NuvioTheme.colors.FocusBackground
-        ),
-        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(NuvioTheme.radii.md)),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1f)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = NuvioTheme.spacing.sm, vertical = NuvioTheme.spacing.xs),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
-        ) {
-            Icon(
-                imageVector = if (checked) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
-                contentDescription = null,
-                modifier = Modifier.size(22.dp),
-                tint = NuvioTheme.colors.TextPrimary
-            )
-            Text(text = text, style = MaterialTheme.typography.bodyMedium, color = NuvioTheme.colors.TextPrimary)
         }
     }
 }

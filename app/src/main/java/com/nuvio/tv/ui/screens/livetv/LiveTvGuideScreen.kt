@@ -83,12 +83,25 @@ private data class FocusedItem(val channel: LiveChannel, val programme: Programm
 fun LiveTvGuideScreen(
     viewModel: LiveTvGuideViewModel = hiltViewModel(),
     showBuiltInHeader: Boolean = true,
-    onPlayChannel: (channel: LiveChannel, logoUrl: String?) -> Unit,
+    onPlay: (streamUrl: String, title: String, headers: Map<String, String>, logoUrl: String?) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    var showSources by remember { mutableStateOf(false) }
+    val tab by viewModel.tab.collectAsStateWithLifecycle()
+    val sources by viewModel.sources.collectAsStateWithLifecycle()
+    val sportsState by viewModel.sportsState.collectAsStateWithLifecycle()
+    val notice by viewModel.notice.collectAsStateWithLifecycle()
 
-    BackHandler(enabled = showSources) { showSources = false }
+    val playChannel: (String) -> Unit = { id ->
+        viewModel.play(id) { launch ->
+            onPlay(launch.sourceUrl, launch.title, launch.sourceHeaders, launch.logo)
+        }
+    }
+    LaunchedEffect(notice) {
+        if (notice?.error == true) {
+            kotlinx.coroutines.delay(6_000)
+            viewModel.dismissNotice()
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -96,52 +109,87 @@ fun LiveTvGuideScreen(
             .background(NuvioTheme.colors.Background)
             .padding(top = NuvioTheme.spacing.xl, start = NuvioTheme.spacing.xxxl, end = NuvioTheme.spacing.xxl)
     ) {
-        when (val load = state.load) {
-            LiveTvLoadState.NotConfigured -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                LiveTvSourcesPanel(
-                    settings = state.settings,
-                    onSave = viewModel::saveSources,
-                    onHideVodChange = viewModel::setHideVod,
-                    onCancel = null
-                )
-            }
-            LiveTvLoadState.Loading -> CenteredMessage("Loading your channels…")
-            is LiveTvLoadState.Failed -> FailedView(
-                message = load.message,
-                onRetry = viewModel::refresh,
-                onSources = { showSources = true }
+        Column(Modifier.fillMaxSize()) {
+            TabBar(
+                showTitle = showBuiltInHeader,
+                tab = tab,
+                enabled = state.load != LiveTvLoadState.NotConfigured,
+                onTab = viewModel::selectTab,
             )
-            is LiveTvLoadState.Ready -> GuideContent(
-                state = state,
-                snapshot = load.snapshot,
-                refreshing = load.refreshing,
-                showBuiltInHeader = showBuiltInHeader,
-                onFilter = viewModel::selectFilter,
-                onShiftWindow = viewModel::shiftWindow,
-                onJumpToNow = viewModel::jumpToNow,
-                onRefresh = viewModel::refresh,
-                onSources = { showSources = true },
-                onToggleFavorite = viewModel::toggleFavorite,
-                onPlay = { channel -> onPlayChannel(channel, load.snapshot.guide.logo(channel)) }
+            Spacer(Modifier.height(NuvioTheme.spacing.md))
+            when (tab) {
+                LiveTvTab.Sources -> LiveTvSourcesTab(
+                    sources = sources,
+                    onAdd = viewModel::addSource,
+                    onUpdate = viewModel::updateSource,
+                    onRemove = viewModel::removeSource,
+                    onRefresh = viewModel::refreshSource,
+                    onTest = viewModel::test,
+                )
+                LiveTvTab.Sports -> LiveTvSportsTab(
+                    state = sportsState,
+                    onDay = viewModel::selectSportsDay,
+                    onLeagues = viewModel::setLeagues,
+                    onToggleTeam = viewModel::toggleFavouriteTeam,
+                    onPlay = playChannel,
+                )
+                LiveTvTab.Guide -> when (val load = state.load) {
+                    LiveTvLoadState.NotConfigured, LiveTvLoadState.Loading -> CenteredMessage("Loading your channels…")
+                    is LiveTvLoadState.Failed -> FailedView(
+                        message = load.message,
+                        onRetry = viewModel::refresh,
+                        onSources = { viewModel.selectTab(LiveTvTab.Sources) }
+                    )
+                    is LiveTvLoadState.Ready -> GuideContent(
+                        state = state,
+                        snapshot = load.snapshot,
+                        refreshing = load.refreshing,
+                        onFilter = viewModel::selectFilter,
+                        onShiftWindow = viewModel::shiftWindow,
+                        onJumpToNow = viewModel::jumpToNow,
+                        onRefresh = viewModel::refresh,
+                        onToggleFavorite = viewModel::toggleFavorite,
+                        onPlay = { channel -> playChannel(channel.id) }
+                    )
+                }
+            }
+        }
+        notice?.let { n ->
+            Text(
+                text = n.text,
+                style = MaterialTheme.typography.titleSmall,
+                color = NuvioTheme.colors.TextPrimary,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = NuvioTheme.spacing.xl)
+                    .background(
+                        if (n.error) NuvioTheme.colors.Error.copy(alpha = 0.9f) else NuvioTheme.colors.BackgroundElevated,
+                        RoundedCornerShape(NuvioTheme.radii.md)
+                    )
+                    .padding(horizontal = NuvioTheme.spacing.lg, vertical = NuvioTheme.spacing.sm)
             )
         }
+    }
+}
 
-        if (showSources && state.load != LiveTvLoadState.NotConfigured) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(NuvioTheme.colors.Background.copy(alpha = 0.92f)),
-                contentAlignment = Alignment.Center
-            ) {
-                LiveTvSourcesPanel(
-                    settings = state.settings,
-                    onSave = { p, g ->
-                        viewModel.saveSources(p, g)
-                        showSources = false
-                    },
-                    onHideVodChange = viewModel::setHideVod,
-                    onCancel = { showSources = false }
-                )
+/** Guide, Sports and Sources, always at the top: one press of Up from anywhere reaches them. */
+@Composable
+private fun TabBar(showTitle: Boolean, tab: LiveTvTab, enabled: Boolean, onTab: (LiveTvTab) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (showTitle) {
+            Text(
+                text = "Live TV",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = NuvioTheme.colors.TextPrimary,
+                modifier = Modifier.padding(end = NuvioTheme.spacing.xl)
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)) {
+            LiveTvTab.entries.forEach { t ->
+                if (enabled || t == LiveTvTab.Sources) {
+                    GuideChip(text = t.label, selected = t == tab, onClick = { onTab(t) }, large = true)
+                }
             }
         }
     }
@@ -179,12 +227,10 @@ private fun GuideContent(
     state: LiveTvGuideUiState,
     snapshot: LiveTvSnapshot,
     refreshing: Boolean,
-    showBuiltInHeader: Boolean,
     onFilter: (ChannelFilter) -> Unit,
     onShiftWindow: (Long) -> Unit,
     onJumpToNow: () -> Unit,
     onRefresh: () -> Unit,
-    onSources: () -> Unit,
     onToggleFavorite: (String) -> Unit,
     onPlay: (LiveChannel) -> Unit,
 ) {
@@ -223,7 +269,6 @@ private fun GuideContent(
 
     Column(modifier = Modifier.fillMaxSize()) {
         GuideHeader(
-            showTitle = showBuiltInHeader,
             status = when {
                 refreshing -> "Updating…"
                 snapshot.playlistError != null -> "Showing saved channels: ${snapshot.playlistError}"
@@ -234,14 +279,13 @@ private fun GuideContent(
                 onJumpToNow()
                 focused?.channel?.let { pendingFocus = FocusTarget(it.id, System.currentTimeMillis()) }
             },
-            onRefresh = onRefresh,
-            onSources = onSources
+            onRefresh = onRefresh
         )
         Spacer(Modifier.height(NuvioTheme.spacing.sm))
         FilterChips(
             filter = state.filter,
             groups = state.groups,
-            hasFavorites = state.settings.favorites.isNotEmpty(),
+            hasFavorites = state.favorites.isNotEmpty(),
             onFilter = onFilter
         )
         Spacer(Modifier.height(NuvioTheme.spacing.sm))
@@ -267,7 +311,7 @@ private fun GuideContent(
                         GuideRow(
                             channel = channel,
                             logo = remember(guide, channel.id) { guide.logo(channel) },
-                            isFavorite = channel.id in state.settings.favorites,
+                            isFavorite = channel.id in state.favorites,
                             row = row,
                             window = window,
                             nowMs = state.nowMs,
@@ -324,33 +368,22 @@ private fun GuideWindow.durationMinutes(): Float = (endMs - startMs).toFloat() /
 
 @Composable
 private fun GuideHeader(
-    showTitle: Boolean,
     status: String,
     onJumpToNow: () -> Unit,
     onRefresh: () -> Unit,
-    onSources: () -> Unit,
 ) {
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            text = "Live TV",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = if (showTitle) NuvioTheme.colors.TextPrimary else Color.Transparent
-        )
         Text(
             text = status,
             style = MaterialTheme.typography.labelMedium,
             color = NuvioTheme.colors.TextTertiary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .padding(start = NuvioTheme.spacing.md)
-                .weight(1f)
+            modifier = Modifier.weight(1f)
         )
         Row(horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)) {
-            PanelButton(text = "Now", onClick = onJumpToNow)
+            PanelButton(text = "Back to now", onClick = onJumpToNow)
             PanelButton(text = "Refresh", onClick = onRefresh)
-            PanelButton(text = "Sources", onClick = onSources)
         }
     }
 }
@@ -376,9 +409,18 @@ private fun FilterChips(
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun GuideChip(text: String, selected: Boolean, onClick: () -> Unit) {
+internal fun GuideChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    large: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
+) {
     Surface(
         onClick = onClick,
+        onLongClick = onLongClick,
+        modifier = modifier,
         colors = ClickableSurfaceDefaults.colors(
             containerColor = if (selected) NuvioTheme.colors.SurfaceVariant else NuvioTheme.colors.BackgroundCard,
             contentColor = if (selected) NuvioTheme.colors.TextPrimary else NuvioTheme.colors.TextSecondary,
@@ -390,9 +432,12 @@ private fun GuideChip(text: String, selected: Boolean, onClick: () -> Unit) {
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelLarge,
+            style = if (large) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelLarge,
             maxLines = 1,
-            modifier = Modifier.padding(horizontal = NuvioTheme.spacing.md, vertical = NuvioTheme.spacing.xs)
+            modifier = Modifier.padding(
+                horizontal = if (large) NuvioTheme.spacing.lg else NuvioTheme.spacing.md,
+                vertical = if (large) NuvioTheme.spacing.sm else NuvioTheme.spacing.xs
+            )
         )
     }
 }

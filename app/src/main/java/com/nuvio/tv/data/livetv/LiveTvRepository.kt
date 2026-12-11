@@ -1,22 +1,37 @@
 package com.nuvio.tv.data.livetv
 
-import android.content.Context
-import android.util.Log
-import dagger.hilt.android.qualifiers.ApplicationContext
+import com.nuvio.app.features.iptv.IptvChannelMerge
+import com.nuvio.app.features.iptv.IptvContentState
+import com.nuvio.app.features.iptv.IptvEpgEntry
+import com.nuvio.app.features.iptv.IptvEpgRepository
+import com.nuvio.app.features.iptv.IptvHideRules
+import com.nuvio.app.features.iptv.IptvMergedChannel
+import com.nuvio.app.features.iptv.IptvPlaybackSession
+import com.nuvio.app.features.iptv.IptvPlaylist
+import com.nuvio.app.features.iptv.IptvRepository
+import com.nuvio.app.features.iptv.IptvSettings
+import com.nuvio.app.features.iptv.IptvTestResult
+import com.nuvio.app.features.iptv.iptvErrorText
+import com.nuvio.app.features.iptv.requestHeaders
+import com.nuvio.app.features.player.PlayerLaunch
+import com.nuvio.livetv.core.GuideView
+import com.nuvio.livetv.core.LiveChannel
+import com.nuvio.livetv.core.MatchedGuide
+import com.nuvio.livetv.core.Programme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import java.io.File
-import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -27,97 +42,201 @@ sealed interface LiveTvLoadState {
     data class Failed(val message: String) : LiveTvLoadState
 }
 
+/** What the guide screen shows: every source's channels (copies merged) and their listings. */
+data class LiveTvSnapshot(
+    val channels: List<LiveChannel>,
+    val guide: GuideView,
+    val playlistFetchedAtMs: Long,
+    val guideFetchedAtMs: Long?,
+    val playlistError: String? = null,
+    val guideError: String? = null,
+)
+
 /**
- * Owns the playlist and guide for the active profile. Shows the cached copy at once, then refreshes
- * from the network when it is stale. Uses its own HTTP client: the app's shared client reports
- * request URLs as crash breadcrumbs, and IPTV links contain the account password.
+ * The guide's data, from Nuvio HTPC's Live TV engine ([IptvRepository]): M3U, Xtream and Stalker sources,
+ * XMLTV and provider guides, copies of a channel merged into one row, hidden groups respected.
+ * Logins stay in the app's private files and are never synced.
  */
 @Singleton
-class LiveTvRepository @Inject constructor(
-    @ApplicationContext context: Context,
-    private val settingsStore: LiveTvSettingsDataStore,
-) {
+@OptIn(ExperimentalCoroutinesApi::class)
+class LiveTvRepository @Inject constructor() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
-    private val loader = LiveTvSourceLoader(client, File(context.filesDir, "live_tv_cache"))
-    private val pipeline = LiveTvPipeline(loader)
 
-    private val _state = MutableStateFlow<LiveTvLoadState>(LiveTvLoadState.NotConfigured)
-    val state: StateFlow<LiveTvLoadState> = _state.asStateFlow()
+    val settings: StateFlow<IptvSettings> get() = IptvRepository.settings
 
-    private var loadJob: Job? = null
-    private var started = false
+    private class Source(val playlist: IptvPlaylist, val state: IptvContentState)
 
-    private data class Sources(val playlist: String, val guide: String, val hideVod: Boolean)
+    private fun sources(playlists: List<IptvPlaylist>): Flow<List<Source>> =
+        if (playlists.isEmpty()) flowOf(emptyList())
+        else combine(playlists.map { p -> IptvRepository.contentState(p.id).map { Source(p, it) } }) { it.toList() }
 
-    /** Starts watching the settings. Safe to call more than once. */
+    val state: StateFlow<LiveTvLoadState> = IptvRepository.settings
+        .map { it.playlists }
+        .distinctUntilChanged()
+        .flatMapLatest { playlists ->
+            combine(
+                sources(playlists),
+                IptvEpgRepository.version,
+                IptvRepository.settings.map { it.hidden }.distinctUntilChanged(),
+            ) { list, _, _ -> build(playlists, list) }
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.Eagerly, LiveTvLoadState.Loading)
+
+    private val merged = HashMap<String, Pair<IptvPlaylist, IptvMergedChannel>>()
+
+    /** Every merged channel of the last build, in guide order, for the sports tab's "watch on" search. */
+    @Volatile
+    private var pool: List<PoolEntry> = emptyList()
+
+    class PoolEntry(val id: String, val playlist: IptvPlaylist, val channel: IptvMergedChannel)
+
+    /** One row of the Sources tab. */
+    data class SourceStatus(
+        val playlist: IptvPlaylist,
+        val channelCount: Int?,
+        val loading: Boolean,
+        val error: String?,
+    )
+
+    val sourceStatus: StateFlow<List<SourceStatus>> = IptvRepository.settings
+        .map { it.playlists }
+        .distinctUntilChanged()
+        .flatMapLatest { playlists ->
+            sources(playlists).map { list ->
+                list.map { s ->
+                    SourceStatus(
+                        playlist = s.playlist,
+                        channelCount = s.state.content?.channels?.size,
+                        loading = s.state.loading,
+                        error = s.state.error?.let(::iptvErrorText),
+                    )
+                }
+            }
+        }
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    fun pool(): List<PoolEntry> = pool
+
+    private fun build(playlists: List<IptvPlaylist>, list: List<Source>): LiveTvLoadState {
+        if (playlists.isEmpty()) return LiveTvLoadState.NotConfigured
+        val loaded = list.filter { it.state.content != null }
+        if (loaded.isEmpty()) {
+            val error = list.firstNotNullOfOrNull { it.state.error }
+            return if (error == null || list.any { it.state.loading }) LiveTvLoadState.Loading
+            else LiveTvLoadState.Failed(iptvErrorText(error))
+        }
+        val channels = ArrayList<LiveChannel>()
+        val programmes = ArrayList<Programme>()
+        val lookup = HashMap<String, Pair<IptvPlaylist, IptvMergedChannel>>()
+        val entries = ArrayList<PoolEntry>()
+        var guideAt: Long? = null
+        for (source in loaded) {
+            val content = IptvHideRules.visible(source.state.content!!, IptvRepository.hidden(source.playlist.id))
+            val names = content.categoryNames
+            IptvEpgRepository.guideState(source.playlist.id).value.guide?.fetchedAt?.let { at ->
+                guideAt = maxOf(guideAt ?: 0L, at)
+            }
+            for (channel in IptvChannelMerge.merge(content.channels)) {
+                val primary = channel.primary
+                val id = IptvRepository.channelRef(source.playlist.id, primary.key)
+                lookup[id] = source.playlist to channel
+                entries += PoolEntry(id, source.playlist, channel)
+                channels += LiveChannel(
+                    id = id,
+                    name = primary.name.ifBlank { "#${primary.num}" },
+                    streamUrl = primary.url.orEmpty(),
+                    logoUrl = channel.sources.firstNotNullOfOrNull { it.logo?.takeIf(String::isNotBlank) },
+                    group = names[primary.categoryId],
+                    number = primary.num.takeIf { it > 0 }?.toString(),
+                    epgId = primary.epgId,
+                    headers = primary.requestHeaders(),
+                    catchupDays = primary.archiveDays,
+                )
+                val entries = channel.sources.firstNotNullOfOrNull { s ->
+                    IptvEpgRepository.guideEntries(source.playlist, s).takeIf { it.isNotEmpty() }
+                }.orEmpty()
+                entries.mapTo(programmes) { it.toProgramme(id) }
+            }
+        }
+        synchronized(merged) {
+            merged.clear()
+            merged.putAll(lookup)
+        }
+        pool = entries
+        return LiveTvLoadState.Ready(
+            LiveTvSnapshot(
+                channels = channels,
+                guide = MatchedGuide(channels, programmes),
+                playlistFetchedAtMs = loaded.minOf { it.state.content!!.fetchedAt },
+                guideFetchedAtMs = guideAt,
+                playlistError = list.firstNotNullOfOrNull { it.state.error }?.let(::iptvErrorText),
+            ),
+            refreshing = list.any { it.state.loading },
+        )
+    }
+
+    private fun IptvEpgEntry.toProgramme(channelId: String) = Programme(
+        channelId = channelId,
+        startMs = startMs,
+        endMs = endMs,
+        title = title,
+        description = desc,
+        categories = listOfNotNull(kind),
+        episode = episode,
+        iconUrl = image,
+        isNew = isNew,
+        isLive = isLive,
+    )
+
     fun start() {
-        if (started) return
-        started = true
-        scope.launch {
-            settingsStore.settings
-                .map { Sources(it.playlistUrl.trim(), it.guideUrl.trim(), it.hideVod) }
-                .distinctUntilChanged()
-                .collect { load(it, force = false) }
+        IptvRepository.ensureLoaded()
+        IptvRepository.refreshAllInBackground(force = false)
+    }
+
+    fun refresh() = IptvRepository.refreshAllInBackground(force = true)
+
+    fun channel(id: String): Pair<IptvPlaylist, IptvMergedChannel>? = synchronized(merged) { merged[id] }
+
+    fun isFavourite(id: String): Boolean = id in IptvRepository.settings.value.favourites
+
+    fun toggleFavourite(id: String) {
+        val (playlist, channel) = channel(id) ?: return
+        IptvRepository.toggleFavourite(playlist.id, channel)
+    }
+
+    /** What the player opens for [id]: portal links renewed, the channel's other copies queued as fallbacks. */
+    suspend fun launch(id: String): PlayerLaunch? {
+        val (playlist, channel) = channel(id) ?: return null
+        val primary = channel.primary
+        val alternates = mapOf(primary.uid to channel.alternates)
+        // Portals and add-ons hand out a short-lived link per play; M3U and Xtream links are used as listed.
+        if (!IptvPlaybackSession.needsLink(playlist, primary)) {
+            return IptvPlaybackSession.launchFor(playlist = playlist, channel = primary, alternates = alternates)
         }
+        val candidates = IptvPlaybackSession.linkCandidates(playlist, primary, fresh = true)
+        return IptvPlaybackSession.launchFor(
+            playlist = playlist,
+            channel = primary,
+            candidates = candidates,
+            alternates = alternates,
+        )
     }
 
-    fun refresh() {
-        val s = settingsStore.settings.value
-        load(Sources(s.playlistUrl.trim(), s.guideUrl.trim(), s.hideVod), force = true)
+    fun addSource(playlist: IptvPlaylist): IptvPlaylist {
+        val added = IptvRepository.addPlaylist(playlist)
+        IptvRepository.refreshInBackground(added.id, force = true)
+        return added
     }
 
-    private fun load(sources: Sources, force: Boolean) {
-        loadJob?.cancel()
-        if (sources.playlist.isEmpty()) {
-            _state.value = LiveTvLoadState.NotConfigured
-            return
-        }
-        loadJob = scope.launch {
-            val guideOverride = sources.guide.ifEmpty { null }
-            if (!force) {
-                val cached = runCatching {
-                    withContext(Dispatchers.IO) {
-                        pipeline.load(sources.playlist, guideOverride, LiveTvSourceLoader.Mode.CACHE_ONLY, sources.hideVod)
-                    }
-                }.getOrNull()
-                _state.value = if (cached != null) LiveTvLoadState.Ready(cached, refreshing = true) else LiveTvLoadState.Loading
-            } else {
-                _state.value = when (val current = _state.value) {
-                    is LiveTvLoadState.Ready -> current.copy(refreshing = true)
-                    else -> LiveTvLoadState.Loading
-                }
-            }
-            val mode = if (force) LiveTvSourceLoader.Mode.NETWORK else LiveTvSourceLoader.Mode.PREFER_CACHE
-            _state.value = try {
-                val snap = withContext(Dispatchers.IO) {
-                    pipeline.load(sources.playlist, guideOverride, mode, sources.hideVod)
-                }
-                if (snap != null) LiveTvLoadState.Ready(snap, refreshing = false) else LiveTvLoadState.Loading
-            } catch (e: LiveTvSourceLoader.LoadException) {
-                LiveTvLoadState.Failed(e.message ?: "Couldn't load the playlist")
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Live TV load failed: ${e.javaClass.simpleName}")
-                LiveTvLoadState.Failed("Couldn't read the playlist")
-            } catch (e: OutOfMemoryError) {
-                Log.w(TAG, "Live TV guide too large for this device")
-                LiveTvLoadState.Failed("The guide is too large for this device. Try a smaller guide link from your provider.")
-            }
-        }
+    fun updateSource(playlist: IptvPlaylist) {
+        IptvRepository.updatePlaylist(playlist)
+        IptvRepository.refreshInBackground(playlist.id, force = true)
     }
 
-    fun clearCache() {
-        scope.launch(Dispatchers.IO) { loader.clear() }
-    }
+    fun removeSource(id: String) = IptvRepository.removePlaylist(id)
 
-    private companion object {
-        const val TAG = "LiveTvRepository"
-    }
+    fun refreshSource(id: String) = IptvRepository.refreshInBackground(id, force = true)
+
+    suspend fun test(playlist: IptvPlaylist): IptvTestResult = IptvRepository.test(playlist)
 }
