@@ -1,0 +1,114 @@
+name: Monkeh TV release
+
+# Builds the full release APKs with this fork's own signing key and publishes them as the
+# newest GitHub release, so one fixed link always downloads the latest build:
+#   https://github.com/cryptomonkeh/NuvioTV/releases/latest/download/app-full-universal-release.apk
+# Run it from the Actions tab (Run workflow). It never touches the upstream release workflow.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: monkeh-tv-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LOCAL_PROPERTIES_BASE64: ${{ secrets.LOCAL_PROPERTIES_BASE64 }}
+      RELEASE_KEYSTORE_BASE64: ${{ secrets.NUVIO_RELEASE_KEYSTORE_BASE64 }}
+      NUVIO_RELEASE_KEY_ALIAS: ${{ secrets.NUVIO_RELEASE_KEY_ALIAS }}
+      NUVIO_RELEASE_KEY_PASSWORD: ${{ secrets.NUVIO_RELEASE_KEY_PASSWORD }}
+      NUVIO_RELEASE_STORE_PASSWORD: ${{ secrets.NUVIO_RELEASE_STORE_PASSWORD }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v6
+
+      - name: Check signing secrets
+        run: |
+          missing=()
+          for name in RELEASE_KEYSTORE_BASE64 NUVIO_RELEASE_KEY_ALIAS NUVIO_RELEASE_KEY_PASSWORD NUVIO_RELEASE_STORE_PASSWORD; do
+            [[ -n "${!name}" ]] || missing+=("${name}")
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "Missing signing secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+
+      - name: Work out the version
+        id: version
+        run: |
+          base_name="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*$/\1/p' app/build.gradle.kts | head -n1)"
+          base_code="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*$/\1/p' app/build.gradle.kts | head -n1)"
+          [[ -n "${base_name}" && -n "${base_code}" ]] || { echo "Could not read versionName/versionCode" >&2; exit 1; }
+          run="${GITHUB_RUN_NUMBER}"
+          if [[ "${base_name}" == *-* ]]; then
+            # 1.2.0-beta.6 -> 1.2.0-beta.6.<run>: newer than the upstream beta it is built from.
+            version="${base_name}.${run}"
+          else
+            # 1.2.0 -> 1.2.1-monkeh.<run>: newer than 1.2.0, older than upstream's next 1.2.1.
+            IFS=. read -r major minor patch <<< "${base_name}"
+            version="${major}.${minor}.$((patch + 1))-monkeh.${run}"
+          fi
+          code=$(( base_code * 1000 + run % 1000 ))
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "code=${code}" >> "${GITHUB_OUTPUT}"
+          echo "base=${base_name}" >> "${GITHUB_OUTPUT}"
+          echo "Building ${version} (versionCode ${code}) from upstream ${base_name}"
+
+      - name: Configure signing and keys
+        run: |
+          keystore_path="${RUNNER_TEMP}/monkeh-release.jks"
+          printf '%s' "${RELEASE_KEYSTORE_BASE64}" | base64 --decode > "${keystore_path}"
+          echo "NUVIO_RELEASE_STORE_FILE=${keystore_path}" >> "${GITHUB_ENV}"
+          if [[ -n "${LOCAL_PROPERTIES_BASE64}" ]]; then
+            printf '%s' "${LOCAL_PROPERTIES_BASE64}" | base64 --decode > local.properties
+            sed -i -E '/^[[:space:]]*(sdk\.dir|NUVIO_RELEASE_[A-Z_]+)[[:space:]]*=/d' local.properties
+          else
+            echo "No LOCAL_PROPERTIES_BASE64 secret: building without Trakt, TMDB and other API keys."
+          fi
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Fetch Usenet sidecars
+        run: |
+          python3 native/usenet/scripts/fetch_prebuilts.py
+          python3 native/usenet/scripts/check_prebuilts.py
+
+      - name: Build full release APKs
+        env:
+          NUVIO_FORK_VERSION_NAME: ${{ steps.version.outputs.version }}
+          NUVIO_FORK_VERSION_CODE: ${{ steps.version.outputs.code }}
+        run: ./gradlew :app:assembleFullRelease --stacktrace
+
+      - name: Publish release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BASE: ${{ steps.version.outputs.base }}
+        run: |
+          mapfile -t apks < <(find app/build/outputs/apk/full/release -maxdepth 1 -type f -name '*.apk' | sort)
+          (( ${#apks[@]} > 0 )) || { echo "No APKs were produced." >&2; exit 1; }
+          printf 'Monkeh Nuvio TV %s, built from upstream NuvioTV %s at %s.\n\nInstall: open the Downloader app on your TV and enter\nhttps://github.com/%s/releases/latest/download/app-full-universal-release.apk\n' \
+            "${VERSION}" "${BASE}" "${GITHUB_SHA::7}" "${GITHUB_REPOSITORY}" > notes.md
+          gh release create "${VERSION}" "${apks[@]}" \
+            --target "${GITHUB_SHA}" \
+            --title "Monkeh Nuvio TV ${VERSION}" \
+            --notes-file notes.md \
+            --latest
+
+      - name: Remove signing material
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/monkeh-release.jks" local.properties

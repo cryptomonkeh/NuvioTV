@@ -129,6 +129,13 @@ val releaseKeyPasswordValue = env("NUVIO_RELEASE_KEY_PASSWORD")
 val releaseStorePasswordValue = env("NUVIO_RELEASE_STORE_PASSWORD")
     ?: localProperties.getProperty("NUVIO_RELEASE_STORE_PASSWORD", "815787")
 
+// Fork settings, from gradle.properties or the release workflow. Defaults keep upstream behaviour.
+val forkAppIdSuffix = providers.gradleProperty("nuvio.fork.appIdSuffix").orNull.orEmpty()
+val updatesGithubOwner = providers.gradleProperty("nuvio.updates.owner").orNull ?: "NuvioMedia"
+val updatesGithubRepo = providers.gradleProperty("nuvio.updates.repo").orNull ?: "NuvioTV"
+val forkVersionName = env("NUVIO_FORK_VERSION_NAME")?.takeIf { it.isNotBlank() }
+val forkVersionCode = env("NUVIO_FORK_VERSION_CODE")?.toIntOrNull()
+
 android {
     namespace = "com.nuvio.tv"
     compileSdk = 36
@@ -180,14 +187,17 @@ android {
         buildConfigField("String", "SENTRY_DSN", buildConfigString(sentryDsn))
 
         // In-app updater (GitHub Releases)
-        buildConfigField("String", "GITHUB_OWNER", "\"NuvioMedia\"")
-        buildConfigField("String", "GITHUB_REPO", "\"NuvioTV\"")
+        buildConfigField("String", "GITHUB_OWNER", buildConfigString(updatesGithubOwner))
+        buildConfigField("String", "GITHUB_REPO", buildConfigString(updatesGithubRepo))
     }
 
     flavorDimensions += "distribution"
     productFlavors {
         create("full") {
             dimension = "distribution"
+            if (forkAppIdSuffix.isNotEmpty()) applicationIdSuffix = forkAppIdSuffix
+            forkVersionName?.let { versionName = it }
+            forkVersionCode?.let { versionCode = it }
             buildConfigField("boolean", "FEATURE_PLUGINS_ENABLED", "true")
             buildConfigField("boolean", "FEATURE_IN_APP_UPDATES_ENABLED", "true")
             buildConfigField("boolean", "FEATURE_IN_APP_TRAILERS_ENABLED", "true")
