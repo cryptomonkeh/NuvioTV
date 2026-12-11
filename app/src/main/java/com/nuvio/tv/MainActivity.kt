@@ -51,6 +51,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
@@ -1168,6 +1169,7 @@ open class MainActivity : ComponentActivity() {
                             if (!hideCalendar) {
                                 add(Screen.Calendar.route)
                             }
+                            add(Screen.LiveTv.route)
                             add(Screen.Settings.route)
                             if (discoverLocation == DiscoverLocation.IN_SIDEBAR) {
                                 add(Screen.Discover.route)
@@ -1180,6 +1182,7 @@ open class MainActivity : ComponentActivity() {
                     val strNavSearch = stringResource(R.string.nav_search)
                     val strNavLibrary = stringResource(R.string.nav_library)
                     val strNavCalendar = stringResource(R.string.nav_calendar)
+                    val strNavLiveTv = stringResource(R.string.nav_live_tv)
                     val strNavSettings = stringResource(R.string.nav_settings)
                     val drawerItems = remember(
                         strNavHome,
@@ -1187,6 +1190,7 @@ open class MainActivity : ComponentActivity() {
                         strNavSearch,
                         strNavLibrary,
                         strNavCalendar,
+                        strNavLiveTv,
                         strNavSettings,
                         discoverLocation,
                         hideCalendar
@@ -1231,6 +1235,13 @@ open class MainActivity : ComponentActivity() {
                                     )
                                 )
                             }
+                            add(
+                                DrawerItem(
+                                    route = Screen.LiveTv.route,
+                                    label = strNavLiveTv,
+                                    icon = Icons.Default.LiveTv
+                                )
+                            )
                             add(
                                 DrawerItem(
                                     route = Screen.Settings.route,

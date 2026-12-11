@@ -1329,6 +1329,23 @@ private fun PlaybackNavHost(
             )
         }
 
+        rootComposable(Screen.LiveTv.route) {
+            com.nuvio.tv.ui.screens.livetv.LiveTvGuideScreen(
+                showBuiltInHeader = !hideBuiltInHeaders,
+                onPlayChannel = { channel, logo ->
+                    navController.navigate(
+                        Screen.Player.createRoute(
+                            streamUrl = channel.streamUrl,
+                            title = channel.name,
+                            headers = channel.headers.takeIf { it.isNotEmpty() },
+                            contentType = "channel",
+                            logo = logo
+                        )
+                    )
+                }
+            )
+        }
+
         rootComposable(Screen.Library.route) {
             LibraryScreen(
                 showBuiltInHeader = !hideBuiltInHeaders,
